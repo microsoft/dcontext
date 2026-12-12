@@ -215,6 +215,9 @@ impl<T: 'static> RegistrationOptions<T> {
 
     /// Use a custom serialization codec instead of bincode.
     /// Both `encode` and `decode` must be provided together.
+    ///
+    /// Decode input is size-limited before this callback runs. The callback
+    /// remains responsible for bounding its own allocations and work.
     pub fn codec(
         mut self,
         encode: impl Fn(&T) -> Result<Vec<u8>, String> + Send + Sync + 'static,
@@ -292,6 +295,7 @@ where
                 opts.version,
                 Box::new(
                     move |bytes: &[u8]| -> Result<Box<dyn ContextValue>, ContextError> {
+                        crate::config::check_decode_size(bytes.len())?;
                         decode(bytes)
                             .map(|v| Box::new(v) as Box<dyn ContextValue>)
                             .map_err(ContextError::DeserializationFailed)
@@ -303,10 +307,8 @@ where
                 opts.version,
                 Box::new(
                     |bytes: &[u8]| -> Result<Box<dyn ContextValue>, ContextError> {
-                        bincode::serde::decode_from_slice::<T, _>(bytes, bincode::config::legacy())
-                            .map(|(value, _)| value)
+                        crate::wire::decode_value::<T>(bytes)
                             .map(|v| Box::new(v) as Box<dyn ContextValue>)
-                            .map_err(|e| ContextError::DeserializationFailed(e.to_string()))
                     },
                 ),
             );
@@ -382,10 +384,7 @@ where
         old_version,
         Box::new(
             move |bytes: &[u8]| -> Result<Box<dyn ContextValue>, ContextError> {
-                let old_val =
-                    bincode::serde::decode_from_slice::<TOld, _>(bytes, bincode::config::legacy())
-                        .map(|(value, _)| value)
-                        .map_err(|e| ContextError::DeserializationFailed(e.to_string()))?;
+                let old_val = crate::wire::decode_value::<TOld>(bytes)?;
                 let current_val = migrate(old_val);
                 Ok(Box::new(current_val) as Box<dyn ContextValue>)
             },
@@ -754,5 +753,46 @@ mod tests {
         assert_eq!(registry.cached_keys(), vec![key]);
         assert!(registry.is_valid_value(key, &TestVal::default()));
         assert_eq!(registry.with_metadata::<usize, _>(key, |n| *n), Some(7));
+    }
+
+    #[test]
+    fn bounds_current_and_migration_value_decoding() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let migrated = Arc::new(AtomicUsize::new(0));
+        let called = Arc::clone(&migrated);
+        let mut builder = RegistryBuilder::new();
+        builder.register_with::<TestVal>("bounded", |opts| opts.version(2));
+        builder.register_migration::<TestVal, TestVal>("bounded", 1, move |value| {
+            called.fetch_add(1, Ordering::Relaxed);
+            value
+        });
+        let map = builder.into_map();
+        let registry = Registry::new(&map);
+        let hostile = (crate::config::MAX_CONTEXT_DECODE_SIZE as u64 + 1).to_le_bytes();
+
+        for version in [1, 2] {
+            let bytes = crate::wire::make_wire_bytes("bounded", version, &hostile);
+            assert!(matches!(
+                crate::wire::deserialize_to_snapshot(&registry, &bytes),
+                Err(ContextError::DeserializationFailed(e)) if e.contains("LimitExceeded")
+            ));
+        }
+        assert_eq!(migrated.load(Ordering::Relaxed), 0);
+
+        let value =
+            bincode::serde::encode_to_vec(TestVal("legacy".into()), bincode::config::legacy())
+                .unwrap();
+        let bytes = crate::wire::make_wire_bytes("bounded", 1, &value);
+        let snapshot = crate::wire::deserialize_to_snapshot(&registry, &bytes).unwrap();
+        assert_eq!(
+            snapshot.values["bounded"]
+                .as_any()
+                .downcast_ref::<TestVal>()
+                .unwrap()
+                .0,
+            "legacy"
+        );
+        assert_eq!(migrated.load(Ordering::Relaxed), 1);
     }
 }

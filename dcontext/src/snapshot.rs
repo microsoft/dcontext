@@ -40,6 +40,9 @@ impl ContextSnapshot {
     }
 
     /// Deserialize wire-format bytes into a snapshot.
+    ///
+    /// Input must fit [`crate::max_context_decode_size`]. Bincode decoding also
+    /// applies a finite accounting budget, independent of serialization limits.
     pub fn deserialize(bytes: &[u8]) -> Result<Self, crate::error::ContextError> {
         crate::registry::with_global_registry(|registry| {
             crate::wire::deserialize_to_snapshot(registry, bytes)

@@ -1,8 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use bincode::de::Decoder;
+use bincode::error::DecodeError;
+use bincode::Decode;
+use serde::Serialize;
 
+use crate::config::MAX_CONTEXT_DECODE_SIZE;
 use crate::error::ContextError;
 use crate::registry::Registry;
 use crate::snapshot::ContextSnapshot;
@@ -10,19 +14,52 @@ use crate::value::ContextValue;
 
 const WIRE_VERSION: u32 = 2;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct WireContext {
     version: u32,
     entries: Vec<WireEntry>,
-    #[serde(default)]
     scope_chain: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct WireEntry {
     key: String,
     key_version: u32,
     value: Vec<u8>,
+}
+
+// Native Vec decoding claims container storage before allocation, unlike the
+// Serde sequence adapter. These fields retain the legacy Serde wire layout.
+impl<C> Decode<C> for WireContext {
+    fn decode<D: Decoder<Context = C>>(decoder: &mut D) -> Result<Self, DecodeError> {
+        Ok(Self {
+            version: Decode::decode(decoder)?,
+            entries: Decode::decode(decoder)?,
+            scope_chain: Decode::decode(decoder)?,
+        })
+    }
+}
+
+impl<C> Decode<C> for WireEntry {
+    fn decode<D: Decoder<Context = C>>(decoder: &mut D) -> Result<Self, DecodeError> {
+        Ok(Self {
+            key: Decode::decode(decoder)?,
+            key_version: Decode::decode(decoder)?,
+            value: Decode::decode(decoder)?,
+        })
+    }
+}
+
+pub(crate) fn decode_value<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, ContextError> {
+    crate::config::check_decode_size(bytes.len())?;
+    bincode::serde::decode_from_slice(
+        bytes,
+        bincode::config::legacy().with_limit::<MAX_CONTEXT_DECODE_SIZE>(),
+    )
+    .map(|(value, _)| value)
+    .map_err(|e| ContextError::DeserializationFailed(e.to_string()))
 }
 
 /// Type alias for deserialized entry result.
@@ -122,9 +159,17 @@ fn deserialize_entry(
 }
 
 fn deserialize_wire(bytes: &[u8]) -> Result<(Vec<WireEntry>, Vec<String>), ContextError> {
-    let wire: WireContext = bincode::serde::decode_from_slice(bytes, bincode::config::legacy())
-        .map(|(value, _)| value)
-        .map_err(|e| ContextError::DeserializationFailed(e.to_string()))?;
+    crate::config::check_decode_size(bytes.len())?;
+    decode_wire_with_limit::<MAX_CONTEXT_DECODE_SIZE>(bytes)
+}
+
+fn decode_wire_with_limit<const LIMIT: usize>(
+    bytes: &[u8],
+) -> Result<(Vec<WireEntry>, Vec<String>), ContextError> {
+    let wire: WireContext =
+        bincode::decode_from_slice(bytes, bincode::config::legacy().with_limit::<LIMIT>())
+            .map(|(value, _)| value)
+            .map_err(|e| ContextError::DeserializationFailed(e.to_string()))?;
 
     match wire.version {
         1 | 2 => Ok((wire.entries, wire.scope_chain)),
@@ -191,5 +236,67 @@ mod tests {
     fn preserves_bincode_one_context_values() {
         let legacy_bytes = [42, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(42_u64.serialize_value().unwrap(), legacy_bytes);
+    }
+
+    #[test]
+    fn rejects_excessive_outer_lengths_before_allocation() {
+        // Entry count, key length, value length, and scope count.
+        for offset in [4, 12, 25, 33] {
+            let mut bytes = make_wire_bytes("k", 1, &[]);
+            bytes[offset..offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            let result = decode_wire_with_limit::<256>(&bytes);
+            assert!(
+                matches!(result, Err(ContextError::DeserializationFailed(ref e))
+                    if e.contains("LimitExceeded")),
+                "length at offset {offset} was not rejected by the decode budget"
+            );
+        }
+
+        let wire = WireContext {
+            version: WIRE_VERSION,
+            entries: Vec::new(),
+            scope_chain: vec!["scope".into()],
+        };
+        let mut bytes = bincode::serde::encode_to_vec(&wire, bincode::config::legacy()).unwrap();
+        bytes[20..28].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_wire_with_limit::<256>(&bytes),
+            Err(ContextError::DeserializationFailed(e)) if e.contains("LimitExceeded")
+        ));
+    }
+
+    #[test]
+    fn decodes_legacy_scopes_versions_and_trailing_bytes() {
+        for version in [1, 2] {
+            let wire = WireContext {
+                version,
+                entries: vec![WireEntry {
+                    key: "key".into(),
+                    key_version: 7,
+                    value: vec![0, 1, 255],
+                }],
+                scope_chain: vec!["remote".into(), "local".into()],
+            };
+            let mut bytes =
+                bincode::serde::encode_to_vec(&wire, bincode::config::legacy()).unwrap();
+            bytes.extend_from_slice(&[42, 43]);
+            let (entries, scopes) = deserialize_wire(&bytes).unwrap();
+            assert_eq!(entries[0].key, "key");
+            assert_eq!(entries[0].key_version, 7);
+            assert_eq!(entries[0].value, [0, 1, 255]);
+            assert_eq!(scopes, ["remote", "local"]);
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_contexts_and_invalid_utf8() {
+        let bytes = make_wire_bytes("k", 1, &[42]);
+        for end in 0..bytes.len() {
+            assert!(deserialize_wire(&bytes[..end]).is_err());
+        }
+
+        let mut bytes = bytes;
+        bytes[20] = 255;
+        assert!(deserialize_wire(&bytes).is_err());
     }
 }

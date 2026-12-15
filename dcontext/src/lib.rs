@@ -25,6 +25,7 @@ mod config;
 #[cfg(feature = "context-key")]
 mod context_key;
 mod future_ext;
+mod import_policy;
 #[macro_use]
 mod macros;
 
@@ -59,6 +60,7 @@ pub use config::{
     max_context_decode_size, max_context_size, max_scope_chain_len, set_max_context_decode_size,
     set_max_context_size, set_max_scope_chain_len, MAX_CONTEXT_DECODE_SIZE,
 };
+pub use import_policy::{ContextImportError, ContextImportPolicy};
 
 use std::collections::HashMap;
 use std::sync::Arc;

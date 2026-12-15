@@ -9,7 +9,7 @@ use crate::ErrorPolicy;
 /// to outgoing actor messages as headers.
 ///
 /// - **Local targets**: attaches a [`ContextSnapshotHeader`] only — no
-///   serialization is performed, preserving local-only context values.
+///   serialization is performed. Core capture excludes local-only values.
 /// - **Remote targets**: serializes context to bytes and attaches a
 ///   [`ContextHeader`] for wire transport.
 ///
@@ -61,7 +61,7 @@ impl OutboundInterceptor for ContextOutboundInterceptor {
             // Remote target: serialize context to wire bytes.
             match dcontext::capture().serialize() {
                 Ok(bytes) => {
-                    headers.insert(ContextHeader { bytes });
+                    headers.insert(ContextHeader::from_bytes(bytes));
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -78,7 +78,10 @@ impl OutboundInterceptor for ContextOutboundInterceptor {
         } else {
             // Local target: snapshot only — no serialization needed.
             let snap = dcontext::capture();
-            headers.insert(ContextSnapshotHeader { snapshot: snap });
+            headers.insert(ContextSnapshotHeader {
+                snapshot: snap,
+                source: None,
+            });
         }
 
         Disposition::Continue

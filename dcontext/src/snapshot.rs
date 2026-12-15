@@ -48,6 +48,20 @@ impl ContextSnapshot {
             crate::wire::deserialize_to_snapshot(registry, bytes)
         })
     }
+
+    /// Import remote context under a receiver-owned key policy.
+    ///
+    /// All wire keys are authorized before any value decoder or migration runs.
+    /// Rejection never returns a partially populated snapshot. Decode budgets,
+    /// local-only exclusion, and wire encoding are unchanged.
+    pub fn deserialize_with_policy(
+        bytes: &[u8],
+        policy: &crate::ContextImportPolicy,
+    ) -> Result<Self, crate::ContextImportError> {
+        crate::registry::with_global_registry(|registry| {
+            crate::wire::deserialize_to_snapshot_with_policy(registry, bytes, policy)
+        })
+    }
 }
 
 impl Default for ContextSnapshot {

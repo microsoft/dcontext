@@ -111,6 +111,30 @@ pub(crate) fn deserialize_to_snapshot(
     bytes: &[u8],
 ) -> Result<ContextSnapshot, ContextError> {
     let (entries, scope_chain) = deserialize_wire(bytes)?;
+    decode_entries(registry, entries, scope_chain)
+}
+
+pub(crate) fn deserialize_to_snapshot_with_policy(
+    registry: &Registry<'_>,
+    bytes: &[u8],
+    policy: &crate::ContextImportPolicy,
+) -> Result<ContextSnapshot, crate::ContextImportError> {
+    let (entries, scope_chain) = deserialize_wire(bytes)?;
+    for entry in &entries {
+        if !policy.allows(&entry.key) {
+            return Err(crate::ContextImportError::Rejected {
+                key: entry.key.clone(),
+            });
+        }
+    }
+    Ok(decode_entries(registry, entries, scope_chain)?)
+}
+
+fn decode_entries(
+    registry: &Registry<'_>,
+    entries: Vec<WireEntry>,
+    scope_chain: Vec<String>,
+) -> Result<ContextSnapshot, ContextError> {
     let mut values = HashMap::new();
 
     for entry in &entries {
@@ -212,6 +236,7 @@ pub(crate) mod test_helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ContextImportError, ContextImportPolicy, RegistryBuilder};
 
     #[test]
     fn preserves_bincode_one_wire_bytes() {
@@ -298,5 +323,106 @@ mod tests {
         let mut bytes = bytes;
         bytes[20] = 255;
         assert!(deserialize_wire(&bytes).is_err());
+    }
+
+    #[test]
+    fn import_preflights_every_key_before_codecs_or_migrations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut builder = RegistryBuilder::new();
+        let decoded = calls.clone();
+        builder.register_with::<u64>("allowed", |opts| {
+            opts.version(2).codec(
+                |value| Ok(value.to_le_bytes().to_vec()),
+                move |_| {
+                    decoded.fetch_add(1, Ordering::Relaxed);
+                    Ok(42)
+                },
+            )
+        });
+        let migrated = calls.clone();
+        builder.register_migration::<u64, u64>("allowed", 1, move |value| {
+            migrated.fetch_add(1, Ordering::Relaxed);
+            value
+        });
+        builder.register::<u64>("denied");
+        builder.register_with::<u64>("local", |opts| opts.local_only());
+        let map = builder.into_map();
+        let registry = Registry::new(&map);
+        let policy = ContextImportPolicy::allow_keys(["allowed"]);
+        for version in [1, 2] {
+            let wire = WireContext {
+                version: WIRE_VERSION,
+                entries: vec![
+                    WireEntry {
+                        key: "allowed".into(),
+                        key_version: version,
+                        value: 42_u64.to_le_bytes().to_vec(),
+                    },
+                    WireEntry {
+                        key: "denied".into(),
+                        key_version: 1,
+                        value: vec![255],
+                    },
+                ],
+                scope_chain: vec!["untrusted-label".into()],
+            };
+            let bytes = bincode::serde::encode_to_vec(&wire, bincode::config::legacy()).unwrap();
+            assert!(matches!(
+                deserialize_to_snapshot_with_policy(&registry, &bytes, &policy),
+                Err(ContextImportError::Rejected { key }) if key == "denied"
+            ));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        for version in [1, 2] {
+            let bytes = make_wire_bytes("allowed", version, &42_u64.to_le_bytes());
+            let snap = deserialize_to_snapshot_with_policy(&registry, &bytes, &policy).unwrap();
+            assert_eq!(snap.values.len(), 1);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        for key in ["unknown", "local"] {
+            let bytes = make_wire_bytes(key, 1, &[]);
+            assert!(matches!(
+                deserialize_to_snapshot_with_policy(&registry, &bytes, &policy),
+                Err(ContextImportError::Rejected { .. })
+            ));
+            assert!(deserialize_to_snapshot_with_policy(
+                &registry,
+                &bytes,
+                &ContextImportPolicy::allow_all(),
+            )
+            .unwrap()
+            .values
+            .is_empty());
+        }
+    }
+
+    #[test]
+    fn policy_intersection_and_decode_errors_remain_distinct() {
+        let left = ContextImportPolicy::allow_keys(["a", "b"]);
+        let right = ContextImportPolicy::allow_keys(["b", "c"]);
+        let combined = left.intersection(&right);
+        let registry = Registry::empty();
+        for key in ["a", "c"] {
+            assert!(matches!(
+                deserialize_to_snapshot_with_policy(
+                    &registry,
+                    &make_wire_bytes(key, 1, &[]),
+                    &combined,
+                ),
+                Err(ContextImportError::Rejected { .. })
+            ));
+        }
+        assert!(deserialize_to_snapshot_with_policy(
+            &registry,
+            &make_wire_bytes("b", 1, &[]),
+            &combined,
+        )
+        .is_ok());
+        assert!(matches!(
+            deserialize_to_snapshot_with_policy(&registry, &[255], &combined),
+            Err(ContextImportError::Decode(_))
+        ));
     }
 }

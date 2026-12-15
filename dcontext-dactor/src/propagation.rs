@@ -6,25 +6,68 @@ use crate::header::{ContextHeader, ContextSnapshotHeader};
 
 /// Extract the propagated context snapshot from actor message headers.
 ///
-/// Checks for a [`ContextSnapshotHeader`] (local hop) first, then falls
-/// back to [`ContextHeader`] (remote wire bytes). Returns `None` if no
-/// propagated context is present.
+/// Raw [`ContextHeader`] bytes take precedence over a snapshot and must satisfy
+/// their receiver-bound policy. Otherwise returns the prepared snapshot or a
+/// same-process [`ContextSnapshotHeader`]. Policy or decode failures return
+/// `None`; use [`try_extract_context`] to distinguish rejection from absence.
 ///
 /// Useful for advanced scenarios such as spawning sub-tasks that need the
 /// propagated context, or inspecting context values without relying on
 /// the task-local scope.
 pub fn extract_context(ctx: &ActorContext) -> Option<ContextSnapshot> {
-    // Prefer local snapshot (preserves local-only values).
-    if let Some(h) = ctx.headers.get::<ContextSnapshotHeader>() {
-        return Some(h.snapshot.clone());
-    }
+    try_extract_context(ctx).ok().flatten()
+}
 
-    // Fall back to wire bytes.
-    if let Some(h) = ctx.headers.get::<ContextHeader>() {
-        return bytes_to_snapshot(&h.bytes);
-    }
+/// Extract context without hiding policy rejection or malformed input.
+pub fn try_extract_context(
+    ctx: &ActorContext,
+) -> Result<Option<ContextSnapshot>, crate::ContextImportError> {
+    snapshot_from_headers(&ctx.headers)
+}
 
-    None
+/// Apply an additional receiver policy during manual extraction.
+/// Local in-process snapshots are preserved; wire-origin snapshots retain their
+/// original bytes and must pass both the bound and additional policies.
+pub fn try_extract_context_with_policy(
+    ctx: &ActorContext,
+    policy: &crate::ContextImportPolicy,
+) -> Result<Option<ContextSnapshot>, crate::ContextImportError> {
+    snapshot_from_headers_with_policy(&ctx.headers, policy)
+}
+
+pub(crate) fn wire_source(headers: &dactor::Headers) -> Option<&ContextHeader> {
+    headers.get::<ContextHeader>().or_else(|| {
+        headers
+            .get::<ContextSnapshotHeader>()
+            .and_then(|h| h.source.as_ref())
+    })
+}
+
+pub(crate) fn snapshot_from_headers(
+    headers: &dactor::Headers,
+) -> Result<Option<ContextSnapshot>, crate::ContextImportError> {
+    // Raw wire input takes precedence over any accompanying snapshot. Once
+    // accepted, the interceptor replaces it with a provenance-bearing snapshot.
+    if let Some(h) = headers.get::<ContextHeader>() {
+        return ContextSnapshot::deserialize_with_policy(&h.bytes, &h.policy).map(Some);
+    }
+    Ok(headers
+        .get::<ContextSnapshotHeader>()
+        .map(|h| h.snapshot.clone()))
+}
+
+pub(crate) fn snapshot_from_headers_with_policy(
+    headers: &dactor::Headers,
+    policy: &crate::ContextImportPolicy,
+) -> Result<Option<ContextSnapshot>, crate::ContextImportError> {
+    if let Some(source) = wire_source(headers) {
+        let effective = source.policy.intersection(policy);
+        if headers.get::<ContextHeader>().is_none() && effective == source.policy {
+            return snapshot_from_headers(headers);
+        }
+        return ContextSnapshot::deserialize_with_policy(&source.bytes, &effective).map(Some);
+    }
+    snapshot_from_headers(headers)
 }
 
 /// Run an async handler body with the propagated dcontext from actor headers.
@@ -57,9 +100,8 @@ where
 
 /// Convert serialized wire bytes into a `ContextSnapshot`.
 ///
-/// Temporarily deserializes into sync (thread-local) storage, captures a
-/// snapshot, then reverts. This avoids interfering with any active task-local
-/// context.
+/// Does not alter sync or task-local context.
+#[cfg(test)]
 pub(crate) fn bytes_to_snapshot(bytes: &[u8]) -> Option<ContextSnapshot> {
     dcontext::ContextSnapshot::deserialize(bytes).ok()
 }

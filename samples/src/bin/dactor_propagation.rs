@@ -8,7 +8,7 @@
 
 use dcontext::{
     attach_snapshot, capture, get_context_variable, initialize, push_scope, set_context_variable,
-    ContextSnapshot, RegistryBuilder,
+    ContextImportPolicy, ContextSnapshot, RegistryBuilder,
 };
 
 fn main() {
@@ -22,7 +22,8 @@ fn main() {
     initialize(builder);
 
     let _outbound = dcontext_dactor::ContextOutboundInterceptor::default();
-    let _inbound = dcontext_dactor::ContextInboundInterceptor::default();
+    let _inbound = dcontext_dactor::ContextInboundInterceptor::default()
+        .with_import_policy(ContextImportPolicy::allow_keys(["request_id", "trace_id"]));
 
     demo_local_propagation();
     demo_serialization_roundtrip();
@@ -72,7 +73,9 @@ fn demo_serialization_roundtrip() {
     println!("  --- bytes sent over network ---");
 
     {
-        let snap = ContextSnapshot::deserialize(&bytes).expect("deserialization should succeed");
+        let policy = ContextImportPolicy::allow_keys(["request_id", "trace_id"]);
+        let snap = ContextSnapshot::deserialize_with_policy(&bytes, &policy)
+            .expect("permitted context should deserialize");
         let _restored = attach_snapshot(snap);
         let rid: String = get_context_variable("request_id").unwrap();
         let tid: String = get_context_variable("trace_id").unwrap();

@@ -1,7 +1,7 @@
 use std::any::Any;
 
 use dactor::HeaderValue;
-use dcontext::ContextSnapshot;
+use dcontext::{ContextImportPolicy, ContextSnapshot};
 
 /// Header carrying serialized context bytes for wire transport.
 ///
@@ -12,9 +12,11 @@ use dcontext::ContextSnapshot;
 ///
 /// For remote transport, register the deserializer with
 /// [`register_context_headers`](crate::register_context_headers) at startup.
+#[derive(Clone)]
 pub struct ContextHeader {
     /// Serialized dcontext bytes (bincode wire format).
     pub(crate) bytes: Vec<u8>,
+    pub(crate) policy: ContextImportPolicy,
 }
 
 impl ContextHeader {
@@ -23,7 +25,13 @@ impl ContextHeader {
     /// Used by the `HeaderRegistry` deserializer to reconstruct this header
     /// from bytes received over the wire.
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
-        Self { bytes }
+        Self::from_bytes_with_policy(bytes, ContextImportPolicy::default())
+    }
+
+    /// Bind receiver-owned policy before manual extraction or interceptor use.
+    /// Do not select this policy from sender-controlled headers.
+    pub fn from_bytes_with_policy(bytes: Vec<u8>, policy: ContextImportPolicy) -> Self {
+        Self { bytes, policy }
     }
 }
 
@@ -44,10 +52,13 @@ impl HeaderValue for ContextHeader {
 
 /// Header carrying a `ContextSnapshot` for in-process (local) propagation.
 ///
-/// This preserves local-only context values that would be lost during
-/// serialization. Preferred over [`ContextHeader`] for same-process actors.
+/// Avoids serialization for same-process actors. Core snapshot capture still
+/// excludes `local_only` registrations.
 pub struct ContextSnapshotHeader {
     pub(crate) snapshot: ContextSnapshot,
+    // Retain original wire provenance so later policy checks cannot treat an
+    // imported snapshot as a trusted in-process snapshot.
+    pub(crate) source: Option<ContextHeader>,
 }
 
 impl HeaderValue for ContextSnapshotHeader {

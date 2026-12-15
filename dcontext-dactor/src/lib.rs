@@ -82,7 +82,7 @@ mod inbound;
 mod outbound;
 mod propagation;
 
-pub use dcontext::{ContextImportError, ContextImportPolicy};
+pub use dcontext::{ContextImportError, ContextImportPolicy, DisallowedKeyAction};
 pub use header::{ContextHeader, ContextSnapshotHeader};
 pub use inbound::ContextInboundInterceptor;
 pub use outbound::ContextOutboundInterceptor;

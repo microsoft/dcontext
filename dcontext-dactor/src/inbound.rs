@@ -6,8 +6,8 @@ use dactor::{
 };
 use dcontext::ContextFutureExt;
 
-use crate::header::{ContextHeader, ContextSnapshotHeader};
-use crate::propagation::{snapshot_from_headers_with_policy, wire_source};
+use crate::header::{ContextHeader, ContextImportFailureHeader, ContextSnapshotHeader};
+use crate::propagation::{snapshot_from_headers_with_policy, wire_policy};
 use crate::ErrorPolicy;
 
 /// Inbound interceptor that propagates dcontext automatically through actor
@@ -71,10 +71,20 @@ impl ContextInboundInterceptor {
     }
 
     /// Restrict wire imports without changing same-process snapshot propagation.
-    /// This intersects with the policy bound during header reconstruction.
+    /// Repeated calls narrow permissions, as does header-bound policy.
     pub fn with_import_policy(mut self, policy: crate::ContextImportPolicy) -> Self {
-        self.import_policy = policy;
+        self.import_policy = self.import_policy.intersection(&policy);
         self
+    }
+
+    fn import_failure(&self, error: &crate::ContextImportError) -> Disposition {
+        match error {
+            crate::ContextImportError::Rejected { .. } => Disposition::Reject(error.to_string()),
+            crate::ContextImportError::Decode(_) if self.error_policy == ErrorPolicy::Reject => {
+                Disposition::Reject("dcontext deserialization failed: corrupt wire bytes".into())
+            }
+            crate::ContextImportError::Decode(_) => Disposition::Continue,
+        }
     }
 }
 
@@ -90,41 +100,34 @@ impl InboundInterceptor for ContextInboundInterceptor {
         headers: &mut Headers,
         _message: &dyn Any,
     ) -> Disposition {
-        let Some(mut source) = wire_source(headers).cloned() else {
+        if headers.get::<ContextHeader>().is_none() {
+            if let Some(failed) = headers.get::<ContextImportFailureHeader>() {
+                return self.import_failure(&failed.error);
+            }
+        }
+        let Some(policy) = wire_policy(headers).map(|p| p.intersection(&self.import_policy)) else {
             return Disposition::Continue;
         };
-        source.policy = source.policy.intersection(&self.import_policy);
+        let result = snapshot_from_headers_with_policy(headers, &self.import_policy);
+        headers.remove::<ContextHeader>();
         headers.remove::<ContextSnapshotHeader>();
-        headers.insert(source);
-        if let Some(wire_header) = headers.get::<ContextHeader>() {
-            match dcontext::ContextSnapshot::deserialize_with_policy(
-                &wire_header.bytes,
-                &wire_header.policy,
-            ) {
-                Ok(snap) => {
-                    let source = wire_header.clone();
-                    headers.remove::<ContextHeader>();
-                    headers.insert(ContextSnapshotHeader {
-                        snapshot: snap,
-                        source: Some(source),
-                    });
-                }
-                Err(crate::ContextImportError::Rejected { key }) => {
-                    return Disposition::Reject(format!(
-                        "remote context key '{key}' is not permitted"
-                    ));
-                }
-                Err(crate::ContextImportError::Decode(_)) => {
+        headers.remove::<ContextImportFailureHeader>();
+        match result {
+            Ok(Some(snapshot)) => headers.insert(ContextSnapshotHeader {
+                snapshot,
+                source: Some(policy),
+            }),
+            Ok(None) => {}
+            Err(error) => {
+                if matches!(error, crate::ContextImportError::Decode(_)) {
                     tracing::warn!(
                         target: "dcontext_dactor",
                         "failed to deserialize dcontext from inbound wire bytes"
                     );
-                    if self.error_policy == ErrorPolicy::Reject {
-                        return Disposition::Reject(
-                            "dcontext deserialization failed: corrupt wire bytes".into(),
-                        );
-                    }
                 }
+                let disposition = self.import_failure(&error);
+                headers.insert(ContextImportFailureHeader { error });
+                return disposition;
             }
         }
 

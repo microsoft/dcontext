@@ -2,7 +2,7 @@ use dactor::ActorContext;
 use dcontext::ContextFutureExt;
 use dcontext::ContextSnapshot;
 
-use crate::header::{ContextHeader, ContextSnapshotHeader};
+use crate::header::{ContextHeader, ContextImportFailureHeader, ContextSnapshotHeader};
 
 /// Extract the propagated context snapshot from actor message headers.
 ///
@@ -27,7 +27,7 @@ pub fn try_extract_context(
 
 /// Apply an additional receiver policy during manual extraction.
 /// Local in-process snapshots are preserved; wire-origin snapshots retain their
-/// original bytes and must pass both the bound and additional policies.
+/// original key names and must pass both the bound and additional policies.
 pub fn try_extract_context_with_policy(
     ctx: &ActorContext,
     policy: &crate::ContextImportPolicy,
@@ -35,12 +35,15 @@ pub fn try_extract_context_with_policy(
     snapshot_from_headers_with_policy(&ctx.headers, policy)
 }
 
-pub(crate) fn wire_source(headers: &dactor::Headers) -> Option<&ContextHeader> {
-    headers.get::<ContextHeader>().or_else(|| {
-        headers
-            .get::<ContextSnapshotHeader>()
-            .and_then(|h| h.source.as_ref())
-    })
+pub(crate) fn wire_policy(headers: &dactor::Headers) -> Option<&crate::ContextImportPolicy> {
+    headers
+        .get::<ContextHeader>()
+        .map(|h| &h.policy)
+        .or_else(|| {
+            headers
+                .get::<ContextSnapshotHeader>()
+                .and_then(|h| h.source.as_ref())
+        })
 }
 
 pub(crate) fn snapshot_from_headers(
@@ -51,6 +54,9 @@ pub(crate) fn snapshot_from_headers(
     if let Some(h) = headers.get::<ContextHeader>() {
         return ContextSnapshot::deserialize_with_policy(&h.bytes, &h.policy).map(Some);
     }
+    if let Some(h) = headers.get::<ContextImportFailureHeader>() {
+        return Err(h.error.clone());
+    }
     Ok(headers
         .get::<ContextSnapshotHeader>()
         .map(|h| h.snapshot.clone()))
@@ -60,12 +66,25 @@ pub(crate) fn snapshot_from_headers_with_policy(
     headers: &dactor::Headers,
     policy: &crate::ContextImportPolicy,
 ) -> Result<Option<ContextSnapshot>, crate::ContextImportError> {
-    if let Some(source) = wire_source(headers) {
-        let effective = source.policy.intersection(policy);
-        if headers.get::<ContextHeader>().is_none() && effective == source.policy {
-            return snapshot_from_headers(headers);
-        }
-        return ContextSnapshot::deserialize_with_policy(&source.bytes, &effective).map(Some);
+    if let Some(h) = headers.get::<ContextHeader>() {
+        let effective = h.policy.intersection(policy);
+        return ContextSnapshot::deserialize_with_policy(&h.bytes, &effective).map(Some);
+    }
+    if let Some(h) = headers.get::<ContextImportFailureHeader>() {
+        return Err(h.error.clone());
+    }
+    if let Some(h) = headers.get::<ContextSnapshotHeader>() {
+        return match &h.source {
+            Some(bound) => {
+                let effective = bound.intersection(policy);
+                if effective == *bound {
+                    Ok(Some(h.snapshot.clone()))
+                } else {
+                    h.snapshot.apply_import_policy(&effective).map(Some)
+                }
+            }
+            None => Ok(Some(h.snapshot.clone())),
+        };
     }
     snapshot_from_headers(headers)
 }

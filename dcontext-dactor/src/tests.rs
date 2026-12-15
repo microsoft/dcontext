@@ -10,7 +10,9 @@ use crate::inbound::ContextInboundInterceptor;
 use crate::outbound::ContextOutboundInterceptor;
 use crate::propagation::{bytes_to_snapshot, extract_context};
 use crate::ErrorPolicy;
-use crate::{ContextImportError, ContextImportPolicy};
+use crate::{ContextImportError, ContextImportPolicy, DisallowedKeyAction};
+
+static COUNTED_DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn request_wire(value: &str) -> Vec<u8> {
     init_registry();
@@ -187,6 +189,137 @@ async fn allowed_wire_policy_propagates_and_cannot_widen_registration_policy() {
     ));
 }
 
+#[test]
+fn repeated_builder_policies_cannot_widen_permissions() {
+    let restricted = ContextInboundInterceptor::default()
+        .with_import_policy(ContextImportPolicy::allow_keys(["other"]))
+        .with_import_policy(ContextImportPolicy::allow_all());
+    let mut headers = Headers::new();
+    headers.insert(ContextHeader::from_bytes(request_wire("denied")));
+    match restricted.on_receive(
+        &make_inbound_ctx(),
+        &RuntimeHeaders::new(),
+        &mut headers,
+        &42_u64,
+    ) {
+        Disposition::Reject(reason) => {
+            assert_eq!(reason, "remote context import rejected by receiver policy");
+        }
+        _ => panic!("a later builder call must not widen the first allowlist"),
+    }
+}
+
+#[tokio::test]
+async fn drop_mode_propagates_allowed_keys_and_does_not_restore_dropped_values() {
+    init_registry();
+    let bytes = {
+        let _scope = dcontext::push_scope("sender");
+        dcontext::set_context_variable("request_id", RequestId("kept".into()));
+        dcontext::set_context_variable("extra_baggage", "dropped".to_string());
+        dcontext::capture().serialize().unwrap()
+    };
+    let drop =
+        ContextImportPolicy::allow_keys(["request_id"]).on_disallowed(DisallowedKeyAction::Drop);
+    let mut registry = HeaderRegistry::new();
+    crate::register_context_headers_with_policy(&mut registry, drop.clone());
+    let mut wire = dactor::WireHeaders::new();
+    wire.insert("dcontext.wire".into(), bytes);
+    let mut actor = actor_context(wire.to_headers(&registry));
+    let snapshot = crate::try_extract_context(&actor).unwrap().unwrap();
+    async {
+        assert!(dcontext::get_context_variable::<RequestId>("request_id").is_some());
+        assert!(dcontext::get_context_variable::<String>("extra_baggage").is_none());
+    }
+    .attach(snapshot)
+    .await;
+    let inbound = ContextInboundInterceptor::default()
+        .with_import_policy(drop)
+        .with_import_policy(ContextImportPolicy::allow_all());
+    for _ in 0..2 {
+        assert!(matches!(
+            inbound.on_receive(
+                &make_inbound_ctx(),
+                &RuntimeHeaders::new(),
+                &mut actor.headers,
+                &42_u64,
+            ),
+            Disposition::Continue
+        ));
+    }
+    assert!(actor.headers.get::<ContextHeader>().is_none());
+    let snapshot =
+        crate::try_extract_context_with_policy(&actor, &ContextImportPolicy::allow_all())
+            .unwrap()
+            .unwrap();
+    async {
+        assert_eq!(
+            dcontext::get_context_variable::<RequestId>("request_id")
+                .unwrap()
+                .0,
+            "kept"
+        );
+        assert!(dcontext::get_context_variable::<String>("extra_baggage").is_none());
+    }
+    .attach(snapshot)
+    .await;
+}
+
+#[tokio::test]
+async fn normalization_releases_wire_payload_and_never_repeats_value_decoding() {
+    use std::sync::atomic::Ordering;
+    init_registry();
+    COUNTED_DECODES.store(0, Ordering::Relaxed);
+    let inbound = ContextInboundInterceptor::default();
+    let ctx = make_inbound_ctx();
+    let rh = RuntimeHeaders::new();
+    for (value, succeeds) in [("valid", true), ("invalid", false)] {
+        let bytes = {
+            let _scope = dcontext::push_scope("sender");
+            dcontext::set_context_variable("counted_context", value.to_string());
+            dcontext::capture().serialize().unwrap()
+        };
+        let mut headers = Headers::new();
+        headers.insert(ContextHeader::from_bytes(bytes));
+        let before = COUNTED_DECODES.load(Ordering::Relaxed);
+        assert!(matches!(
+            inbound.on_receive(&ctx, &rh, &mut headers, &42_u64),
+            Disposition::Continue
+        ));
+        assert!(headers.get::<ContextHeader>().is_none());
+        assert_eq!(COUNTED_DECODES.load(Ordering::Relaxed), before + 1);
+        let actor = actor_context(headers);
+        for _ in 0..2 {
+            let extracted = crate::try_extract_context(&actor);
+            assert_eq!(extracted.is_ok(), succeeds);
+            let wrapper = inbound.wrap_handler(&ctx, &actor.headers);
+            assert_eq!(wrapper.is_some(), succeeds);
+            if let Some(wrapper) = wrapper {
+                wrapper(Box::pin(async {})).await;
+            }
+        }
+        if succeeds {
+            let filtered = crate::try_extract_context_with_policy(
+                &actor,
+                &ContextImportPolicy::allow_keys(["other"])
+                    .on_disallowed(DisallowedKeyAction::Drop),
+            )
+            .unwrap()
+            .unwrap();
+            async {
+                assert!(dcontext::get_context_variable::<String>("counted_context").is_none());
+            }
+            .attach(filtered)
+            .await;
+        }
+        let mut headers = actor.headers;
+        assert!(matches!(
+            inbound.on_receive(&ctx, &rh, &mut headers, &42_u64),
+            Disposition::Continue
+        ));
+        assert_eq!(COUNTED_DECODES.load(Ordering::Relaxed), before + 1);
+    }
+}
+
 // ── Test context type ──────────────────────────────────────────
 
 #[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -196,6 +329,20 @@ fn init_registry() {
     let mut builder = dcontext::RegistryBuilder::new();
     builder.register::<RequestId>("request_id");
     builder.register_with::<String>("local_secret", |opts| opts.local_only());
+    builder.register::<String>("extra_baggage");
+    builder.register_with::<String>("counted_context", |opts| {
+        opts.codec(
+            |value| Ok(value.as_bytes().to_vec()),
+            |bytes| {
+                COUNTED_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let value = String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string())?;
+                if value == "invalid" {
+                    return Err("test failure".into());
+                }
+                Ok(value)
+            },
+        )
+    });
     let _ = dcontext::try_initialize(builder);
 }
 

@@ -93,15 +93,38 @@ register_context_headers_with_policy(&mut registry, policy);
 Configure both boundaries: header registration binds receiver policy before
 manual extraction, while the interceptor also protects directly constructed
 headers. Their policies intersect; a permissive interceptor cannot widen a
-registration policy. Never select policy from sender-controlled headers.
+registration policy, and repeated `with_import_policy` calls only narrow it.
+Never select policy from sender-controlled headers.
 
-The entire wire payload is rejected if any key is disallowed, **before any value
-decoder, custom codec, or migration runs**. This includes unknown and local-only
-wire keys; ordinary allow-all decoding continues to skip them. Rejection is not
-silent filtering and never produces a partially populated snapshot.
-`LogAndContinue` applies only to malformed optional context, not policy denial.
+By default, the entire wire payload is rejected if any key is disallowed,
+**before any value decoder, custom codec, or migration runs**. This includes
+unknown and local-only wire keys. For correlation/baggage data during rolling
+upgrades, opt into dropping disallowed keys without decoding their values:
+
+```rust
+use dcontext_dactor::{ContextImportPolicy, DisallowedKeyAction};
+
+let policy = ContextImportPolicy::allow_keys(["request_id", "trace_id"])
+    .on_disallowed(DisallowedKeyAction::Drop);
+```
+
+Set the action before combining policies. Intersections retain every policy's
+strict rejections and only import keys allowed by all policies: a drop policy
+cannot downgrade another boundary's rejection. Dropped keys are never restored
+by later wider policies. Configure Drop at both boundaries when needed.
+`LogAndContinue` applies only to malformed optional context, not strict policy
+denial. Rejection text is fixed and never includes sender-controlled key text;
+the structured error's `key` remains untrusted and must be escaped/bounded if
+an application chooses to log it.
 Denied wire input cannot hide behind an accompanying local snapshot, and
-normalized wire snapshots retain their original provenance for later checks.
+normalized wire snapshots retain original key names (including unknown/dropped keys)
+and receiver policy for later checks, **not the original wire values**.
+Normalization borrows the wire payload and releases it after success or failure.
+Later policy narrowing filters/rejects the decoded snapshot without rerunning
+value callbacks. A cached import failure prevents handler wrapping or manual
+extraction from repeating a failed decode under `LogAndContinue`.
+Original names allow a later strict policy to reject the same wire keys even
+when an earlier Drop policy already removed their values.
 Real same-process snapshots remain unaffected by the wire policy. Core
 `capture()` already excludes `local_only` registrations; this PR preserves that
 behavior rather than adding them to snapshots.

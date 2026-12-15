@@ -453,12 +453,26 @@ let snapshot = dcontext::ContextSnapshot::deserialize_with_policy(&bytes, &polic
 ```
 
 Every wire key is checked before any value decoder, custom codec, or migration
-runs. A disallowed key rejects the complete payload with
+runs. By default a disallowed key rejects the complete payload with
 `ContextImportError::Rejected`; malformed/over-budget input instead returns
 `ContextImportError::Decode`. Unknown or local-only wire keys must also satisfy
 the allowlist, but are still excluded from the restored snapshot. No partially
 populated snapshot is returned. Existing decoding limits and wire bytes are
 unchanged.
+
+For availability-oriented correlation/baggage imports during rolling upgrades,
+choose filtering explicitly:
+
+```rust,ignore
+let policy = dcontext::ContextImportPolicy::allow_keys(["request_id", "trace_id"])
+    .on_disallowed(dcontext::DisallowedKeyAction::Drop);
+```
+
+Dropped values never run decoders or migrations. Intersected policies preserve
+each boundary's strict rejections; a Drop policy cannot weaken a Reject policy.
+Later policies cannot restore dropped keys. Normalized bridge snapshots retain
+only original key names and policy, not wire values, and policy rechecks do not
+decode values again. Rejection messages omit sender-controlled key text.
 
 This policy does not authenticate the sender. Derive sensitive state from trusted
 local credentials, not wire context. `allow_all()` is available for explicitly

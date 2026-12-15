@@ -111,7 +111,7 @@ pub(crate) fn deserialize_to_snapshot(
     bytes: &[u8],
 ) -> Result<ContextSnapshot, ContextError> {
     let (entries, scope_chain) = deserialize_wire(bytes)?;
-    decode_entries(registry, entries, scope_chain)
+    decode_entries(registry, &entries, scope_chain)
 }
 
 pub(crate) fn deserialize_to_snapshot_with_policy(
@@ -121,23 +121,29 @@ pub(crate) fn deserialize_to_snapshot_with_policy(
 ) -> Result<ContextSnapshot, crate::ContextImportError> {
     let (entries, scope_chain) = deserialize_wire(bytes)?;
     for entry in &entries {
-        if !policy.allows(&entry.key) {
+        if policy.rejects(&entry.key) {
             return Err(crate::ContextImportError::Rejected {
                 key: entry.key.clone(),
             });
         }
     }
-    Ok(decode_entries(registry, entries, scope_chain)?)
+    let mut snapshot = decode_entries(
+        registry,
+        entries.iter().filter(|entry| policy.allows(&entry.key)),
+        scope_chain,
+    )?;
+    snapshot.import_keys = Some(entries.into_iter().map(|entry| entry.key).collect());
+    Ok(snapshot)
 }
 
-fn decode_entries(
+fn decode_entries<'a>(
     registry: &Registry<'_>,
-    entries: Vec<WireEntry>,
+    entries: impl IntoIterator<Item = &'a WireEntry>,
     scope_chain: Vec<String>,
 ) -> Result<ContextSnapshot, ContextError> {
     let mut values = HashMap::new();
 
-    for entry in &entries {
+    for entry in entries {
         if let Some((static_key, val)) = deserialize_entry(registry, entry)? {
             values.insert(static_key, Arc::from(val));
         }
@@ -146,6 +152,7 @@ fn decode_entries(
     Ok(ContextSnapshot {
         values: Arc::new(values),
         scope_chain,
+        import_keys: None,
     })
 }
 
@@ -236,7 +243,7 @@ pub(crate) mod test_helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ContextImportError, ContextImportPolicy, RegistryBuilder};
+    use crate::{ContextImportError, ContextImportPolicy, DisallowedKeyAction, RegistryBuilder};
 
     #[test]
     fn preserves_bincode_one_wire_bytes() {
@@ -424,5 +431,130 @@ mod tests {
             deserialize_to_snapshot_with_policy(&registry, &[255], &combined),
             Err(ContextImportError::Decode(_))
         ));
+    }
+
+    #[test]
+    fn drop_mode_skips_disallowed_values_and_preserves_strict_intersection() {
+        let mut builder = RegistryBuilder::new();
+        builder.register::<u64>("allowed");
+        builder.register_with::<u64>("denied", |opts| {
+            opts.codec(
+                |value| Ok(value.to_le_bytes().to_vec()),
+                |_| panic!("dropped values must not invoke a codec"),
+            )
+        });
+        let map = builder.into_map();
+        let registry = Registry::new(&map);
+        let bytes = bincode::serde::encode_to_vec(
+            WireContext {
+                version: WIRE_VERSION,
+                entries: vec![
+                    WireEntry {
+                        key: "allowed".into(),
+                        key_version: 1,
+                        value: 42_u64.to_le_bytes().to_vec(),
+                    },
+                    WireEntry {
+                        key: "denied".into(),
+                        key_version: 1,
+                        value: vec![255],
+                    },
+                    WireEntry {
+                        key: "future-key".into(),
+                        key_version: 99,
+                        value: vec![255],
+                    },
+                ],
+                scope_chain: vec![],
+            },
+            bincode::config::legacy(),
+        )
+        .unwrap();
+        let drop =
+            ContextImportPolicy::allow_keys(["allowed"]).on_disallowed(DisallowedKeyAction::Drop);
+        let strict = ContextImportPolicy::allow_keys(["allowed", "denied", "future-key"]);
+        for policy in [
+            drop.clone(),
+            drop.intersection(&strict),
+            strict.intersection(&drop),
+        ] {
+            let snapshot = deserialize_to_snapshot_with_policy(&registry, &bytes, &policy).unwrap();
+            assert_eq!(snapshot.values.len(), 1);
+            assert_eq!(
+                snapshot.import_keys.as_deref().unwrap(),
+                &["allowed", "denied", "future-key"]
+            );
+            let wider = snapshot
+                .apply_import_policy(&ContextImportPolicy::allow_all())
+                .unwrap();
+            assert_eq!(wider.values.len(), 1);
+            assert!(matches!(
+                snapshot.apply_import_policy(&ContextImportPolicy::allow_keys(["allowed"])),
+                Err(ContextImportError::Rejected { .. })
+            ));
+        }
+        let rejecting = drop.intersection(&ContextImportPolicy::allow_keys(["allowed", "denied"]));
+        assert!(matches!(
+            deserialize_to_snapshot_with_policy(&registry, &bytes, &rejecting),
+            Err(ContextImportError::Rejected { key }) if key == "future-key"
+        ));
+    }
+
+    #[test]
+    fn normalized_import_retains_unknown_keys_without_retaining_values_or_redecoding() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let decoded = calls.clone();
+        let mut builder = RegistryBuilder::new();
+        builder.register_with::<u64>("known", |opts| {
+            opts.codec(
+                |_| Ok(vec![]),
+                move |_| {
+                    decoded.fetch_add(1, Ordering::Relaxed);
+                    Ok(42)
+                },
+            )
+        });
+        let map = builder.into_map();
+        let registry = Registry::new(&map);
+        for key in ["known", "future-key"] {
+            let snapshot = deserialize_to_snapshot_with_policy(
+                &registry,
+                &make_wire_bytes(key, 1, &vec![0; 4096]),
+                &ContextImportPolicy::allow_all(),
+            )
+            .unwrap();
+            assert_eq!(snapshot.import_keys.as_deref().unwrap(), &[key]);
+            assert!(matches!(
+                snapshot.apply_import_policy(&ContextImportPolicy::allow_keys(["other"])),
+                Err(ContextImportError::Rejected { .. })
+            ));
+            let filtered = snapshot
+                .apply_import_policy(
+                    &ContextImportPolicy::allow_keys(["other"])
+                        .on_disallowed(DisallowedKeyAction::Drop),
+                )
+                .unwrap();
+            assert!(filtered.values.is_empty());
+            assert_eq!(filtered.import_keys.as_deref().unwrap(), &[key]);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn rejection_text_does_not_reflect_untrusted_wire_keys() {
+        let key = "\u{1b}[31mforged\nlog-line".repeat(4096);
+        let error = deserialize_to_snapshot_with_policy(
+            &Registry::empty(),
+            &make_wire_bytes(&key, 1, &[]),
+            &ContextImportPolicy::allow_keys(["allowed"]),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "remote context import rejected by receiver policy"
+        );
+        assert!(matches!(error, ContextImportError::Rejected { key: actual } if actual == key));
     }
 }

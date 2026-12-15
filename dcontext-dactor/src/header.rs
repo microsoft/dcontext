@@ -1,7 +1,7 @@
 use std::any::Any;
 
 use dactor::HeaderValue;
-use dcontext::{ContextImportPolicy, ContextSnapshot};
+use dcontext::{ContextImportError, ContextImportPolicy, ContextSnapshot};
 
 /// Header carrying serialized context bytes for wire transport.
 ///
@@ -56,9 +56,26 @@ impl HeaderValue for ContextHeader {
 /// excludes `local_only` registrations.
 pub struct ContextSnapshotHeader {
     pub(crate) snapshot: ContextSnapshot,
-    // Retain original wire provenance so later policy checks cannot treat an
-    // imported snapshot as a trusted in-process snapshot.
-    pub(crate) source: Option<ContextHeader>,
+    // Imported snapshots retain policy and original key names, not wire values.
+    pub(crate) source: Option<ContextImportPolicy>,
+}
+
+pub(crate) struct ContextImportFailureHeader {
+    pub(crate) error: ContextImportError,
+}
+
+impl HeaderValue for ContextImportFailureHeader {
+    fn header_name(&self) -> &'static str {
+        "dcontext.import_failure"
+    }
+
+    fn to_bytes(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
 
 impl HeaderValue for ContextSnapshotHeader {

@@ -56,7 +56,8 @@ pub use wire::{make_wire_bytes, make_wire_bytes_v};
 
 // Configuration
 pub use config::{
-    max_context_size, max_scope_chain_len, set_max_context_size, set_max_scope_chain_len,
+    max_context_decode_size, max_context_size, max_scope_chain_len, set_max_context_decode_size,
+    set_max_context_size, set_max_scope_chain_len, MAX_CONTEXT_DECODE_SIZE,
 };
 
 use std::collections::HashMap;

@@ -404,17 +404,41 @@ Serialization always writes the key's current version. Deserialization accepts t
 
 ## 13. Configuration
 
-dcontext exposes runtime limits for serialized context size and visible scope-chain length:
+dcontext exposes independent limits for outbound serialization, inbound decoding,
+and visible scope-chain length:
 
 ```rust
 dcontext::set_max_context_size(64 * 1024);
+dcontext::set_max_context_decode_size(64 * 1024)?;
 dcontext::set_max_scope_chain_len(32);
 ```
 
 Query the active limits with:
 
 - `max_context_size()`
+- `max_context_decode_size()`
 - `max_scope_chain_len()`
+
+Inbound contexts default to a finite 64 MiB input ceiling
+(`MAX_CONTEXT_DECODE_SIZE`). Bincode also uses a fixed 64 MiB decoding-accounting
+budget for outer structures, default values, and migration source values.
+Outer collection lengths are checked against this budget before allocation.
+Applications can lower the input ceiling with `set_max_context_decode_size`;
+values above the hard ceiling return an error without changing the setting.
+Zero restores the finite default, rather than disabling protection.
+
+These are decode-accounting and input limits, not a process-memory or execution-time
+sandbox. Application-provided `Deserialize` implementations, custom codecs, and
+migration callbacks remain responsible for their internal allocations and work.
+Custom codecs receive size-checked input before invocation.
+
+This changes acceptance of oversized or excessive-allocation inbound contexts,
+not the wire encoding. Existing supported version tags, value codecs, migrations,
+and trailing-data handling are preserved. `set_max_context_size(0)` still disables
+only the outbound serialization limit; it does not disable inbound protection.
+Coordinate input limits across RPC peers before rollout. A sender's serialization
+success does not guarantee that a receiver with a stricter input or decode budget
+will accept its context.
 
 ## 14. Scope Chain
 

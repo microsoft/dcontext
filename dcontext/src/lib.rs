@@ -25,6 +25,7 @@ mod config;
 #[cfg(feature = "context-key")]
 mod context_key;
 mod future_ext;
+mod import_policy;
 #[macro_use]
 mod macros;
 
@@ -59,6 +60,7 @@ pub use config::{
     max_context_decode_size, max_context_size, max_scope_chain_len, set_max_context_decode_size,
     set_max_context_size, set_max_scope_chain_len, MAX_CONTEXT_DECODE_SIZE,
 };
+pub use import_policy::{ContextImportError, ContextImportPolicy, DisallowedKeyAction};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -81,6 +83,7 @@ pub(crate) fn capture_with_registry(
     ContextSnapshot {
         values: Arc::new(values),
         scope_chain,
+        import_keys: None,
     }
 }
 
@@ -91,6 +94,7 @@ pub(crate) fn store_from_snapshot_with_registry(
     let ContextSnapshot {
         values,
         scope_chain,
+        ..
     } = snap;
     let values: HashMap<&'static str, Arc<dyn ContextValue>> = values
         .iter()

@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 /// Errors returned by dcontext operations.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum ContextError {
     #[error("context key '{0}' is not registered")]
     NotRegistered(String),

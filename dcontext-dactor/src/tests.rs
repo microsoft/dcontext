@@ -10,6 +10,315 @@ use crate::inbound::ContextInboundInterceptor;
 use crate::outbound::ContextOutboundInterceptor;
 use crate::propagation::{bytes_to_snapshot, extract_context};
 use crate::ErrorPolicy;
+use crate::{ContextImportError, ContextImportPolicy, DisallowedKeyAction};
+
+static COUNTED_DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn request_wire(value: &str) -> Vec<u8> {
+    init_registry();
+    let _scope = dcontext::push_scope("sender");
+    dcontext::set_context_variable("request_id", RequestId(value.into()));
+    dcontext::capture().serialize().unwrap()
+}
+
+fn actor_context(headers: Headers) -> ActorContext {
+    let mut ctx = ActorContext::new(
+        ActorId {
+            node: NodeId("receiver".into()),
+            local: 1,
+        },
+        "receiver".into(),
+    );
+    ctx.headers = headers;
+    ctx
+}
+
+#[test]
+fn receiver_bound_policy_applies_to_manual_and_deprecated_helpers() {
+    let bytes = request_wire("denied");
+    let mut registry = HeaderRegistry::new();
+    crate::register_context_headers_with_policy(
+        &mut registry,
+        ContextImportPolicy::allow_keys(std::iter::empty::<String>()),
+    );
+    let mut wire = dactor::WireHeaders::new();
+    wire.insert("dcontext.wire".into(), bytes);
+    wire.insert("claimed-peer".into(), b"trusted-admin".to_vec());
+    let mut ctx = actor_context(wire.to_headers(&registry));
+    ctx.headers.insert(ContextSnapshotHeader {
+        snapshot: ContextSnapshot::empty(),
+        source: None,
+    });
+    assert!(matches!(
+        crate::try_extract_context(&ctx),
+        Err(ContextImportError::Rejected { .. })
+    ));
+    assert!(extract_context(&ctx).is_none());
+    let inbound = ContextInboundInterceptor::default();
+    assert!(matches!(
+        inbound.on_receive(
+            &make_inbound_ctx(),
+            &RuntimeHeaders::new(),
+            &mut ctx.headers,
+            &42_u64
+        ),
+        Disposition::Reject(_)
+    ));
+    assert!(ctx.headers.get::<ContextSnapshotHeader>().is_none());
+    assert!(inbound
+        .wrap_handler(&make_inbound_ctx(), &ctx.headers)
+        .is_none());
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn rejection_never_attaches_context_through_deprecated_helper() {
+    let mut headers = Headers::new();
+    headers.insert(ContextHeader::from_bytes_with_policy(
+        request_wire("denied"),
+        ContextImportPolicy::allow_keys(std::iter::empty::<String>()),
+    ));
+    let ctx = actor_context(headers);
+    let result = async {
+        crate::with_propagated_context(&ctx, async {
+            dcontext::get_context_variable::<RequestId>("request_id")
+        })
+        .await
+    }
+    .attach(ContextSnapshot::empty())
+    .await;
+    assert!(result.is_none());
+}
+
+#[tokio::test]
+async fn restrictive_policy_preserves_local_snapshots_but_rechecks_wire_provenance() {
+    let bytes = request_wire("remote");
+    let mut headers = Headers::new();
+    headers.insert(ContextHeader::from_bytes(bytes));
+    let ctx = make_inbound_ctx();
+    let rh = RuntimeHeaders::new();
+    let legacy = ContextInboundInterceptor::default();
+    assert!(matches!(
+        legacy.on_receive(&ctx, &rh, &mut headers, &42_u64),
+        Disposition::Continue
+    ));
+    let actor = actor_context(headers);
+    assert!(crate::try_extract_context(&actor).unwrap().is_some());
+    let deny = ContextImportPolicy::allow_keys(std::iter::empty::<String>());
+    assert!(matches!(
+        crate::try_extract_context_with_policy(&actor, &deny),
+        Err(ContextImportError::Rejected { .. })
+    ));
+    let mut headers = actor.headers;
+    let restricted = ContextInboundInterceptor::default().with_import_policy(deny.clone());
+    assert!(restricted.wrap_handler(&ctx, &headers).is_none());
+    let mut forged = make_inbound_ctx();
+    forged.remote = false;
+    forged.origin_node = Some(NodeId("claimed-trusted-node".into()));
+    assert!(matches!(
+        restricted.on_receive(&forged, &rh, &mut headers, &42_u64),
+        Disposition::Reject(_)
+    ));
+    assert!(extract_context(&actor_context(headers)).is_none());
+
+    let snap = {
+        let _scope = dcontext::push_scope("local");
+        dcontext::set_context_variable("request_id", RequestId("local".into()));
+        dcontext::set_context_variable("local_secret", "local-only".to_string());
+        dcontext::capture()
+    };
+    let mut headers = Headers::new();
+    headers.insert(ContextSnapshotHeader {
+        snapshot: snap,
+        source: None,
+    });
+    assert!(matches!(
+        restricted.on_receive(&ctx, &rh, &mut headers, &42_u64),
+        Disposition::Continue
+    ));
+    let result = restricted.wrap_handler(&ctx, &headers).unwrap()(Box::pin(async {
+        assert_eq!(
+            dcontext::get_context_variable::<RequestId>("request_id")
+                .unwrap()
+                .0,
+            "local"
+        );
+        assert!(dcontext::get_context_variable::<String>("local_secret").is_none());
+    }));
+    result.await;
+}
+
+#[tokio::test]
+async fn allowed_wire_policy_propagates_and_cannot_widen_registration_policy() {
+    let mut headers = Headers::new();
+    headers.insert(ContextHeader::from_bytes_with_policy(
+        request_wire("allowed"),
+        ContextImportPolicy::allow_keys(["request_id"]),
+    ));
+    let inbound =
+        ContextInboundInterceptor::default().with_import_policy(ContextImportPolicy::allow_all());
+    let ctx = make_inbound_ctx();
+    assert!(matches!(
+        inbound.on_receive(&ctx, &RuntimeHeaders::new(), &mut headers, &42_u64),
+        Disposition::Continue
+    ));
+    inbound.wrap_handler(&ctx, &headers).unwrap()(Box::pin(async {
+        assert_eq!(
+            dcontext::get_context_variable::<RequestId>("request_id")
+                .unwrap()
+                .0,
+            "allowed"
+        );
+    }))
+    .await;
+    let actor = actor_context(headers);
+    assert!(
+        crate::try_extract_context_with_policy(&actor, &ContextImportPolicy::allow_all())
+            .unwrap()
+            .is_some()
+    );
+
+    let mut headers = Headers::new();
+    headers.insert(ContextHeader::from_bytes_with_policy(
+        request_wire("denied"),
+        ContextImportPolicy::allow_keys(["other"]),
+    ));
+    assert!(matches!(
+        inbound.on_receive(&ctx, &RuntimeHeaders::new(), &mut headers, &42_u64),
+        Disposition::Reject(_)
+    ));
+}
+
+#[test]
+fn repeated_builder_policies_cannot_widen_permissions() {
+    let restricted = ContextInboundInterceptor::default()
+        .with_import_policy(ContextImportPolicy::allow_keys(["other"]))
+        .with_import_policy(ContextImportPolicy::allow_all());
+    let mut headers = Headers::new();
+    headers.insert(ContextHeader::from_bytes(request_wire("denied")));
+    match restricted.on_receive(
+        &make_inbound_ctx(),
+        &RuntimeHeaders::new(),
+        &mut headers,
+        &42_u64,
+    ) {
+        Disposition::Reject(reason) => {
+            assert_eq!(reason, "remote context import rejected by receiver policy");
+        }
+        _ => panic!("a later builder call must not widen the first allowlist"),
+    }
+}
+
+#[tokio::test]
+async fn drop_mode_propagates_allowed_keys_and_does_not_restore_dropped_values() {
+    init_registry();
+    let bytes = {
+        let _scope = dcontext::push_scope("sender");
+        dcontext::set_context_variable("request_id", RequestId("kept".into()));
+        dcontext::set_context_variable("extra_baggage", "dropped".to_string());
+        dcontext::capture().serialize().unwrap()
+    };
+    let drop =
+        ContextImportPolicy::allow_keys(["request_id"]).on_disallowed(DisallowedKeyAction::Drop);
+    let mut registry = HeaderRegistry::new();
+    crate::register_context_headers_with_policy(&mut registry, drop.clone());
+    let mut wire = dactor::WireHeaders::new();
+    wire.insert("dcontext.wire".into(), bytes);
+    let mut actor = actor_context(wire.to_headers(&registry));
+    let snapshot = crate::try_extract_context(&actor).unwrap().unwrap();
+    async {
+        assert!(dcontext::get_context_variable::<RequestId>("request_id").is_some());
+        assert!(dcontext::get_context_variable::<String>("extra_baggage").is_none());
+    }
+    .attach(snapshot)
+    .await;
+    let inbound = ContextInboundInterceptor::default()
+        .with_import_policy(drop)
+        .with_import_policy(ContextImportPolicy::allow_all());
+    for _ in 0..2 {
+        assert!(matches!(
+            inbound.on_receive(
+                &make_inbound_ctx(),
+                &RuntimeHeaders::new(),
+                &mut actor.headers,
+                &42_u64,
+            ),
+            Disposition::Continue
+        ));
+    }
+    assert!(actor.headers.get::<ContextHeader>().is_none());
+    let snapshot =
+        crate::try_extract_context_with_policy(&actor, &ContextImportPolicy::allow_all())
+            .unwrap()
+            .unwrap();
+    async {
+        assert_eq!(
+            dcontext::get_context_variable::<RequestId>("request_id")
+                .unwrap()
+                .0,
+            "kept"
+        );
+        assert!(dcontext::get_context_variable::<String>("extra_baggage").is_none());
+    }
+    .attach(snapshot)
+    .await;
+}
+
+#[tokio::test]
+async fn normalization_releases_wire_payload_and_never_repeats_value_decoding() {
+    use std::sync::atomic::Ordering;
+    init_registry();
+    COUNTED_DECODES.store(0, Ordering::Relaxed);
+    let inbound = ContextInboundInterceptor::default();
+    let ctx = make_inbound_ctx();
+    let rh = RuntimeHeaders::new();
+    for (value, succeeds) in [("valid", true), ("invalid", false)] {
+        let bytes = {
+            let _scope = dcontext::push_scope("sender");
+            dcontext::set_context_variable("counted_context", value.to_string());
+            dcontext::capture().serialize().unwrap()
+        };
+        let mut headers = Headers::new();
+        headers.insert(ContextHeader::from_bytes(bytes));
+        let before = COUNTED_DECODES.load(Ordering::Relaxed);
+        assert!(matches!(
+            inbound.on_receive(&ctx, &rh, &mut headers, &42_u64),
+            Disposition::Continue
+        ));
+        assert!(headers.get::<ContextHeader>().is_none());
+        assert_eq!(COUNTED_DECODES.load(Ordering::Relaxed), before + 1);
+        let actor = actor_context(headers);
+        for _ in 0..2 {
+            let extracted = crate::try_extract_context(&actor);
+            assert_eq!(extracted.is_ok(), succeeds);
+            let wrapper = inbound.wrap_handler(&ctx, &actor.headers);
+            assert_eq!(wrapper.is_some(), succeeds);
+            if let Some(wrapper) = wrapper {
+                wrapper(Box::pin(async {})).await;
+            }
+        }
+        if succeeds {
+            let filtered = crate::try_extract_context_with_policy(
+                &actor,
+                &ContextImportPolicy::allow_keys(["other"])
+                    .on_disallowed(DisallowedKeyAction::Drop),
+            )
+            .unwrap()
+            .unwrap();
+            async {
+                assert!(dcontext::get_context_variable::<String>("counted_context").is_none());
+            }
+            .attach(filtered)
+            .await;
+        }
+        let mut headers = actor.headers;
+        assert!(matches!(
+            inbound.on_receive(&ctx, &rh, &mut headers, &42_u64),
+            Disposition::Continue
+        ));
+        assert_eq!(COUNTED_DECODES.load(Ordering::Relaxed), before + 1);
+    }
+}
 
 // ── Test context type ──────────────────────────────────────────
 
@@ -19,6 +328,21 @@ struct RequestId(String);
 fn init_registry() {
     let mut builder = dcontext::RegistryBuilder::new();
     builder.register::<RequestId>("request_id");
+    builder.register_with::<String>("local_secret", |opts| opts.local_only());
+    builder.register::<String>("extra_baggage");
+    builder.register_with::<String>("counted_context", |opts| {
+        opts.codec(
+            |value| Ok(value.as_bytes().to_vec()),
+            |bytes| {
+                COUNTED_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let value = String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string())?;
+                if value == "invalid" {
+                    return Err("test failure".into());
+                }
+                Ok(value)
+            },
+        )
+    });
     let _ = dcontext::try_initialize(builder);
 }
 
@@ -26,9 +350,7 @@ fn init_registry() {
 
 #[test]
 fn context_header_has_wire_bytes() {
-    let header = ContextHeader {
-        bytes: vec![1, 2, 3],
-    };
+    let header = ContextHeader::from_bytes(vec![1, 2, 3]);
     assert_eq!(header.header_name(), "dcontext.wire");
     assert_eq!(header.to_bytes(), Some(vec![1, 2, 3]));
 }
@@ -37,6 +359,7 @@ fn context_header_has_wire_bytes() {
 fn snapshot_header_is_local_only() {
     let header = ContextSnapshotHeader {
         snapshot: ContextSnapshot::empty(),
+        source: None,
     };
     assert_eq!(header.header_name(), "dcontext.snapshot");
     assert!(
@@ -137,9 +460,7 @@ fn inbound_log_and_continue_on_corrupt_bytes() {
     let mut headers = Headers::new();
     let msg = 42u64;
 
-    headers.insert(ContextHeader {
-        bytes: vec![0xFF, 0xFE, 0xFD],
-    });
+    headers.insert(ContextHeader::from_bytes(vec![0xFF, 0xFE, 0xFD]));
 
     let disposition = interceptor.on_receive(&ctx, &rh, &mut headers, &msg);
     assert!(
@@ -162,9 +483,7 @@ fn inbound_reject_policy_rejects_on_corrupt_bytes() {
     let mut headers = Headers::new();
     let msg = 42u64;
 
-    headers.insert(ContextHeader {
-        bytes: vec![0xFF, 0xFE, 0xFD],
-    });
+    headers.insert(ContextHeader::from_bytes(vec![0xFF, 0xFE, 0xFD]));
 
     let disposition = interceptor.on_receive(&ctx, &rh, &mut headers, &msg);
     assert!(
@@ -199,6 +518,7 @@ fn inbound_interceptor_preserves_existing_snapshot() {
 
     headers.insert(ContextSnapshotHeader {
         snapshot: ContextSnapshot::empty(),
+        source: None,
     });
 
     let disposition = interceptor.on_receive(&ctx, &rh, &mut headers, &msg);
@@ -222,7 +542,7 @@ fn inbound_interceptor_converts_wire_to_snapshot() {
     let mut headers = Headers::new();
     let msg = 42u64;
 
-    headers.insert(ContextHeader { bytes: wire_bytes });
+    headers.insert(ContextHeader::from_bytes(wire_bytes));
 
     let disposition = interceptor.on_receive(&ctx, &rh, &mut headers, &msg);
     assert!(matches!(disposition, Disposition::Continue));
@@ -262,7 +582,7 @@ fn bytes_to_snapshot_invalid_bytes() {
 // ── extract_context tests ──────────────────────────────────────
 
 #[test]
-fn extract_context_prefers_snapshot() {
+fn extract_context_does_not_hide_invalid_wire_behind_snapshot() {
     let mut actor_ctx = ActorContext::new(
         ActorId {
             node: NodeId("n".into()),
@@ -273,13 +593,14 @@ fn extract_context_prefers_snapshot() {
 
     actor_ctx.headers.insert(ContextSnapshotHeader {
         snapshot: ContextSnapshot::empty(),
+        source: None,
     });
-    actor_ctx.headers.insert(ContextHeader {
-        bytes: vec![1, 2, 3],
-    });
+    actor_ctx
+        .headers
+        .insert(ContextHeader::from_bytes(vec![1, 2, 3]));
 
     let result = extract_context(&actor_ctx);
-    assert!(result.is_some());
+    assert!(result.is_none());
 }
 
 #[test]
@@ -359,7 +680,7 @@ fn end_to_end_remote_propagation() {
 
     // Simulate receiving wire bytes (as if from remote transport).
     let mut headers = Headers::new();
-    headers.insert(ContextHeader { bytes: wire_bytes });
+    headers.insert(ContextHeader::from_bytes(wire_bytes));
 
     // Inbound interceptor converts wire to snapshot.
     let inbound = ContextInboundInterceptor::default();
@@ -403,9 +724,10 @@ async fn with_propagated_context_establishes_scope() {
         },
         "test".into(),
     );
-    actor_ctx
-        .headers
-        .insert(ContextSnapshotHeader { snapshot: snap });
+    actor_ctx.headers.insert(ContextSnapshotHeader {
+        snapshot: snap,
+        source: None,
+    });
 
     let result = crate::with_propagated_context(&actor_ctx, async {
         let rid: RequestId = dcontext::get_context_variable("request_id").unwrap_or_default();
@@ -448,7 +770,10 @@ fn wrap_handler_returns_some_when_snapshot_present() {
     let interceptor = ContextInboundInterceptor::default();
     let ctx = make_inbound_ctx();
     let mut headers = Headers::new();
-    headers.insert(ContextSnapshotHeader { snapshot: snap });
+    headers.insert(ContextSnapshotHeader {
+        snapshot: snap,
+        source: None,
+    });
 
     let wrapper = interceptor.wrap_handler(&ctx, &headers);
     assert!(
@@ -483,7 +808,10 @@ async fn wrap_handler_restores_context_in_handler_future() {
     let interceptor = ContextInboundInterceptor::default();
     let ctx = make_inbound_ctx();
     let mut headers = Headers::new();
-    headers.insert(ContextSnapshotHeader { snapshot: snap });
+    headers.insert(ContextSnapshotHeader {
+        snapshot: snap,
+        source: None,
+    });
 
     let wrapper = interceptor.wrap_handler(&ctx, &headers).unwrap();
 
@@ -540,7 +868,10 @@ async fn wrap_handler_end_to_end_local() {
     let msg = 42u64;
 
     // Insert snapshot directly (simulates what outbound does for local targets)
-    headers.insert(ContextSnapshotHeader { snapshot: snap });
+    headers.insert(ContextSnapshotHeader {
+        snapshot: snap,
+        source: None,
+    });
 
     // Inbound: on_receive normalizes, wrap_handler wraps
     let inbound = ContextInboundInterceptor::default();
@@ -582,7 +913,7 @@ async fn wrap_handler_end_to_end_remote() {
     };
 
     let mut headers = Headers::new();
-    headers.insert(ContextHeader { bytes: wire_bytes });
+    headers.insert(ContextHeader::from_bytes(wire_bytes));
 
     let inbound = ContextInboundInterceptor::default();
     let in_ctx = make_inbound_ctx();
@@ -628,7 +959,7 @@ fn register_context_headers_enables_wire_roundtrip() {
 
     // Outbound: insert ContextHeader into Headers, then convert to wire format.
     let mut headers = Headers::new();
-    headers.insert(ContextHeader { bytes: wire_bytes });
+    headers.insert(ContextHeader::from_bytes(wire_bytes));
     let wire_headers = headers.to_wire();
 
     // Simulate remote transport: wire_headers arrive on receiver side.

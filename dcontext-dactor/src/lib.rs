@@ -14,7 +14,7 @@
 //!
 //! 1. **Outbound interceptor** (sender side) — [`ContextOutboundInterceptor`]
 //!    captures the current dcontext and attaches it as message headers.
-//!    - Local targets → [`ContextSnapshotHeader`] (preserves local-only values)
+//!    - Local targets → [`ContextSnapshotHeader`] (no serialization)
 //!    - Remote targets → [`ContextHeader`] (serialized wire bytes)
 //!
 //! 2. **Inbound interceptor** (receiver side) — [`ContextInboundInterceptor`]
@@ -42,8 +42,8 @@
 //! ## Local vs. Remote
 //!
 //! - **Local** (same process): Context is propagated via
-//!   [`ContextSnapshot`](dcontext::ContextSnapshot), preserving local-only
-//!   values that cannot be serialized. **No serialization is performed.**
+//!   [`ContextSnapshot`](dcontext::ContextSnapshot). Core capture excludes
+//!   `local_only` registrations. **No serialization is performed.**
 //!
 //! - **Remote** (cross-process): Context is serialized to bytes via
 //!   [`dcontext::ContextSnapshot::serialize`] and transmitted as a wire
@@ -82,10 +82,12 @@ mod inbound;
 mod outbound;
 mod propagation;
 
+pub use dcontext::{ContextImportError, ContextImportPolicy, DisallowedKeyAction};
 pub use header::{ContextHeader, ContextSnapshotHeader};
 pub use inbound::ContextInboundInterceptor;
 pub use outbound::ContextOutboundInterceptor;
 pub use propagation::extract_context;
+pub use propagation::{try_extract_context, try_extract_context_with_policy};
 
 #[allow(deprecated)]
 pub use propagation::with_propagated_context;
@@ -107,8 +109,20 @@ pub use propagation::with_propagated_context;
 /// // pass registry to your transport / runtime
 /// ```
 pub fn register_context_headers(registry: &mut dactor::HeaderRegistry) {
-    registry.register("dcontext.wire", |bytes: &[u8]| {
-        Some(Box::new(ContextHeader::from_bytes(bytes.to_vec())))
+    register_context_headers_with_policy(registry, ContextImportPolicy::default());
+}
+
+/// Bind receiver-owned policy at wire-header reconstruction, including manual
+/// extraction before the inbound interceptor. Defaults cannot weaken this policy.
+pub fn register_context_headers_with_policy(
+    registry: &mut dactor::HeaderRegistry,
+    policy: ContextImportPolicy,
+) {
+    registry.register("dcontext.wire", move |bytes: &[u8]| {
+        Some(Box::new(ContextHeader::from_bytes_with_policy(
+            bytes.to_vec(),
+            policy.clone(),
+        )))
     });
 }
 

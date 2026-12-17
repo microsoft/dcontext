@@ -516,6 +516,7 @@ fn test_from_snapshot_with_isolated_registry_filters_invalid() {
     let snap = ContextSnapshot {
         values: Arc::new(values),
         scope_chain: vec!["remote".into()],
+        import_keys: None,
     };
 
     let store = crate::store_from_snapshot_with_registry(snap, &registry);
@@ -1820,6 +1821,7 @@ fn test_snapshot_to_store_filters_unknown_keys() {
     let snap = ContextSnapshot {
         values: std::sync::Arc::new(values),
         scope_chain: vec![],
+        import_keys: None,
     };
 
     let store: crate::store::ContextStore = snap.into();
@@ -1847,6 +1849,7 @@ fn test_snapshot_to_store_filters_local_keys() {
     let snap = ContextSnapshot {
         values: std::sync::Arc::new(values),
         scope_chain: vec![],
+        import_keys: None,
     };
 
     let store: crate::store::ContextStore = snap.into();

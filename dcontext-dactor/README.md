@@ -55,7 +55,7 @@ OutboundInterceptor                 InboundInterceptor
 
 **Outbound** — The `ContextOutboundInterceptor` captures the current context
 and attaches it to the message headers. For **local** targets, it uses a
-zero-copy snapshot (preserving local-only values). For **remote** targets, it
+snapshot without serialization. For **remote** targets, it
 serializes to wire bytes.
 
 **Inbound** — The `ContextInboundInterceptor` works in two stages:
@@ -67,10 +67,96 @@ serializes to wire bytes.
 
 | Scenario | Header Type | Serialization | Local-only values |
 |----------|-------------|---------------|-------------------|
-| Same process | `ContextSnapshotHeader` | None | ✅ Preserved |
+| Same process | `ContextSnapshotHeader` | None | ❌ Excluded by core snapshot capture |
 | Cross-network | `ContextHeader` | Bincode bytes | ❌ Excluded |
 
 ## Error Handling
+
+### Receiver-owned context import policy
+
+The default preserves legacy import and does **not** make remote values trusted
+identity or authorization claims. Restrict wire keys explicitly when a remote
+sender must not supply tenant IDs, roles, or other security-sensitive state:
+
+```rust
+use dcontext_dactor::{
+    ContextImportPolicy, ContextInboundInterceptor, register_context_headers_with_policy,
+};
+
+let policy = ContextImportPolicy::allow_keys(["request_id", "trace_id"]);
+let inbound = ContextInboundInterceptor::default().with_import_policy(policy.clone());
+let mut registry = dactor::HeaderRegistry::new();
+register_context_headers_with_policy(&mut registry, policy);
+// Install inbound in the actor runtime and registry in its transport integration.
+```
+
+Configure both boundaries: header registration binds receiver policy before
+manual extraction, while the interceptor also protects directly constructed
+headers. Their policies intersect; a permissive interceptor cannot widen a
+registration policy, and repeated `with_import_policy` calls only narrow it.
+Never select policy from sender-controlled headers.
+
+By default, the entire wire payload is rejected if any key is disallowed,
+**before any value decoder, custom codec, or migration runs**. This includes
+unknown and local-only wire keys. For correlation/baggage data during rolling
+upgrades, opt into dropping disallowed keys without decoding their values:
+
+```rust
+use dcontext_dactor::{ContextImportPolicy, DisallowedKeyAction};
+
+let policy = ContextImportPolicy::allow_keys(["request_id", "trace_id"])
+    .on_disallowed(DisallowedKeyAction::Drop);
+```
+
+Set the action before combining policies. Intersections retain every policy's
+strict rejections and only import keys allowed by all policies: a drop policy
+cannot downgrade another boundary's rejection. Dropped keys are never restored
+by later wider policies. Configure Drop at both boundaries when needed.
+`LogAndContinue` applies only to malformed optional context, not strict policy
+denial. Rejection text is fixed and never includes sender-controlled key text;
+the structured error's `key` remains untrusted and must be escaped/bounded if
+an application chooses to log it.
+Denied wire input cannot hide behind an accompanying local snapshot, and
+normalized wire snapshots retain original key names (including unknown/dropped keys)
+and receiver policy for later checks, **not the original wire values**.
+Normalization borrows the wire payload and releases it after success or failure.
+Later policy narrowing filters/rejects the decoded snapshot without rerunning
+value callbacks. A cached import failure prevents handler wrapping or manual
+extraction from repeating a failed decode under `LogAndContinue`.
+Original names allow a later strict policy to reject the same wire keys even
+when an earlier Drop policy already removed their values.
+Real same-process snapshots remain unaffected by the wire policy. Core
+`capture()` already excludes `local_only` registrations; this PR preserves that
+behavior rather than adding them to snapshots.
+
+`extract_context` and the deprecated `with_propagated_context` obey header-bound
+policy; they never attach rejected context. For explicit error handling use
+`try_extract_context`. `try_extract_context_with_policy` applies an additional
+policy without widening an existing one, including after normalization.
+Legacy optional helpers return no snapshot on failure; applications requiring
+denial to fail the operation must use the fallible helper or inbound interceptor.
+
+For consumers outside dactor:
+
+```rust,ignore
+let snapshot = dcontext::ContextSnapshot::deserialize_with_policy(&bytes, &policy)?;
+```
+
+`ContextImportError::Rejected` is distinct from `ContextImportError::Decode`.
+The existing `ContextError` enum and `ContextSnapshot::deserialize` API are
+unchanged. All inbound paths retain finite decoding limits and identical legacy
+wire encoding; rejected keys never appear in handler context. Scope-chain names
+remain untrusted descriptive labels, not authenticated provenance.
+
+`ContextImportPolicy::allow_all()` explicitly permits all remotely serializable
+registered keys. Use it only when every admitted sender is authorized to supply
+them. This release adds **no authentication mechanism**: neither `remote`,
+`origin_node`, nor wire headers prove identity. Authenticate and authorize peers
+in the actual transport before selecting any identity-dependent policy or
+decoding headers. dactor's pending authentication APIs are not required:
+the bridge continues to use published dactor 0.3.3 without a git/path patch.
+Default import remains permissive and does not remediate remote-context forgery
+unless a suitable receiver policy is configured.
 
 Both interceptors accept an `ErrorPolicy`:
 

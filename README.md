@@ -22,13 +22,17 @@ and even process boundaries via serialization.
 
 ## Quick Start
 
-Requires Rust 1.89 or newer. Version 0.9.1 updates dependencies and migrates
-to bincode 2.0.1 with legacy encoding, preserving existing wire bytes.
+Requires Rust 1.89 or newer. Version 0.10.0 adds mandatory inbound decode
+budgets and opt-in receiver-owned context import policies. The minor bump
+marks intentionally stricter input acceptance; existing source APIs and wire
+encoding are preserved. It also updates dependencies and uses bincode 2.0.1
+with legacy encoding, preserving existing wire bytes.
 Bincode 3.0.0 is excluded because it intentionally fails compilation.
+See the [release and upgrade notes](docs/releases/0.10.0.md).
 
 ```toml
 [dependencies]
-dcontext = "0.9"
+dcontext = "0.10"
 ```
 
 ```rust

@@ -540,11 +540,11 @@ Current features:
 Default features:
 
 ```toml
-dcontext = { version = "0.9", default-features = true }
+dcontext = { version = "0.10", default-features = true }
 ```
 
 Disable defaults if you only want the core API:
 
 ```toml
-dcontext = { version = "0.9", default-features = false }
+dcontext = { version = "0.10", default-features = false }
 ```
